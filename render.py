@@ -33,6 +33,9 @@ W_IN, DPI = 11.0, 110
 RUN_COLORS = ["#000000", "#0072B2", "#E69F00", "#CC79A7", "#56B4E9", "#D55E00"]
 AGREE_COLORS = [to_hex(plt.get_cmap("Purples")(x)) for x in np.linspace(0.3, 1.0, trends.N_RUNS)]
 
+# low-CAPE levels low / medium / high: one purple, darker = higher (as on MesoXV)
+LC_COLORS = ["#d3c6e6", "#9474bd", "#3f1f6b"]
+
 REGIONS = {
     "plains":     ("Plains", [-106.0, -86.0, 29.0, 47.0]),
     "midwest":    ("Midwest", [-100.0, -84.0, 37.0, 46.5]),
@@ -136,6 +139,31 @@ class Region:
         cl = ax.contour(self.x, self.y, f, levels=[trends.THRESH], colors=[color],
                         linewidths=1.7 if newest else 1.1, transform=HRRR_CRS, zorder=3)
         return self._save([cf_, cl])
+
+    def levels(self, lv):
+        """One run's low-CAPE levels (low / medium / high)."""
+        f = self.ax.contourf(self.x, self.y, lv.astype(np.float32), levels=[0.5, 1.5, 2.5, 3.5], colors=LC_COLORS,
+                             alpha=0.9, transform=HRRR_CRS, zorder=2)
+        return self._save([f])
+
+    def lc_run(self, lv, color, newest=False):
+        """One run's medium-or-high area in its own colour, for stacking runs. Outlines only
+        (the newest run faintly filled): these areas are big, and six fills turn to mud."""
+        f = lv.astype(np.float32)
+        arts = [self.ax.contour(self.x, self.y, f, levels=[1.5], colors=[color], linewidths=2.8 if newest else 1.9,
+                                transform=HRRR_CRS, zorder=3)]
+        if newest:
+            arts.append(self.ax.contourf(self.x, self.y, f, levels=[1.5, 3.5], colors=[color], alpha=0.10,
+                                         transform=HRRR_CRS, zorder=2))
+        return self._save(arts)
+
+    def lc_agree(self, cnt, newest_lv):
+        arts = [self.ax.contourf(self.x, self.y, cnt.astype(np.float32), levels=np.arange(0.5, trends.N_RUNS + 1),
+                                 colors=AGREE_COLORS, alpha=0.9, transform=HRRR_CRS, zorder=2)]
+        if newest_lv is not None and (newest_lv >= 2).any():
+            arts.append(self.ax.contour(self.x, self.y, newest_lv.astype(np.float32), levels=[1.5], colors=["#000000"],
+                                        linewidths=1.6, transform=HRRR_CRS, zorder=3))
+        return self._save(arts)
 
     def agree(self, cnt, newest_uh):
         ax = self.ax

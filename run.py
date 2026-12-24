@@ -113,7 +113,76 @@ def _render_region(args):
     return reg, entries
 
 
-def build(store, newest, regions, out, live, workers):
+def _render_lowcape(args):
+    """Worker: one region's low-CAPE layers. Returns (region, {window: entry})."""
+    reg, x, y, mask, newest, runs, levels_by_window, cnts, out = args
+    import render
+    import lowcape
+    rr = render.Region(reg, x, y, mask)
+    entries = {}
+    for wid, lvs in levels_by_window.items():
+        folder = os.path.join(out, "img", newest.strftime("%Y%m%d%H"), reg, wid)
+        os.makedirs(folder, exist_ok=True)
+
+        def put(name, png):
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(png)
+        e = {"runs": {}, "agree": 0}
+        for k, r in enumerate(runs):
+            rid, lv = r.strftime("%Y%m%d%H"), lvs.get(r)
+            if lv is None:
+                e["runs"][rid] = None                 # this run doesn't reach the window
+                continue
+            top = int(lv[mask].max())                 # 0 = nothing to draw in this region
+            e["runs"][rid] = lowcape.summary(lv, mask) + [top]
+            if top >= 1:
+                put("lc_%s_lv.png" % rid, rr.levels(lv))
+            if top >= 2:
+                put("lc_%s.png" % rid, rr.lc_run(lv, render.RUN_COLORS[k], newest=k == 0))
+        cnt, ncov = cnts[wid]
+        if cnt is not None and cnt[mask].max() > 0:
+            put("lc_agree.png", rr.lc_agree(cnt, lvs.get(runs[0])))
+            e["agree"], e["agree_max"] = ncov, int(cnt[mask].max())
+        entries[wid] = e
+    rr.close()
+    return reg, entries
+
+
+def build_lowcape(lc, hrrr_grid, newest, regions, out, workers):
+    """The low-CAPE half of a map set: the "lowcape" block of trends.json."""
+    import render
+    import trends
+    import lowcape
+    t0 = time.time()
+    runs, hrs, wins = trends.runs_for(newest), trends.valid_hours(newest), trends.windows(newest)
+    pairs = [(r, trends.fhour(r, v)) for r in runs for v in hrs if trends.covers(r, v)]
+    lost = lc.fill(pairs, workers)
+    lc.forget(runs)
+    print("  low-CAPE fields: %d hours (%d missing) in %.0f s" % (len(pairs), lost, time.time() - t0), flush=True)
+    t1, grid = time.time(), lc.grid(hrrr_grid)
+    by_win = {wid: lowcape.window_levels(lc, runs, vs, trends.fhour, trends.covers) for wid, vs in wins}
+    cnts = {wid: lowcape.agreement(f) for wid, f in by_win.items()}
+    jobs, info = [], {}
+    for reg in regions:
+        sl, mask = render.region_slice(grid, reg, pad=20), render.region_mask(grid, reg)
+        tr, both, more = lowcape.trend(lc, runs, hrs, mask, trends.fhour, trends.covers)
+        word, detail = lowcape.verdict([tr[r]["area"] for r in runs])
+        info[reg] = {"runs": {r.strftime("%Y%m%d%H"): v for r, v in tr.items()}, "hours": len(both), "more_cape": more,
+                     "trend": word, "detail": detail}
+        cut = {w: {r: (a[sl] if a is not None else None) for r, a in f.items()} for w, f in by_win.items()}
+        ccut = {w: ((c[sl] if c is not None else None), n) for w, (c, n) in cnts.items()}
+        jobs.append((reg, grid.x[sl[1]], grid.y[sl[0]], mask[sl], newest, runs, cut, ccut, out))
+    if workers > 1:
+        with cf.ProcessPoolExecutor(workers) as ex:
+            layers = dict(ex.map(_render_lowcape, jobs))
+    else:
+        layers = dict(_render_lowcape(j) for j in jobs)
+    print("  low-CAPE maps for %d regions in %.0f s" % (len(regions), time.time() - t1), flush=True)
+    return {"layers": layers, "regions": info, "colors": render.LC_COLORS, "stp": lowcape.LC_STP,
+            "storm_dbz": lowcape.LC_STORM_DBZ, "cape_low": lowcape.LC_CAPE_LOW}
+
+
+def build(store, lc, newest, regions, out, live, workers):
     import render
     import trends
     t0 = time.time()
@@ -150,6 +219,13 @@ def build(store, newest, regions, out, live, workers):
             layers[reg] = entries
     print("  drew %d regions in %.0f s" % (len(regions), time.time() - t1), flush=True)
 
+    low = None
+    if lc is not None:
+        try:
+            low = build_lowcape(lc, store.hgrid, newest, regions, out, workers)
+        except Exception as e:               # the rotation maps still go out
+            print("  low-CAPE maps failed: %s: %s" % (type(e).__name__, e), flush=True)
+
     meta = {
         "set": newest.strftime("%Y%m%d%H"),
         "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -164,6 +240,7 @@ def build(store, newest, regions, out, live, workers):
         "windows": [{"id": wid, "label": span_label(vs) if wid == "all" else hour_label(vs[0]),
                      "short": "all" if wid == "all" else short_hour(vs[0])} for wid, vs in wins],
         "layers": layers,
+        "lowcape": low,
     }
     with open(os.path.join(out, "trends.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=1)
@@ -203,14 +280,17 @@ def main():
     ap.add_argument("--hours", type=float, default=6, help="live: how long to keep running")
     ap.add_argument("--regions", default=",".join(render.REGIONS))
     ap.add_argument("--out", default=os.path.join(HERE, "docs"))
+    ap.add_argument("--no-lowcape", action="store_true", help="only the rotating-storm maps (much less to download)")
     ap.add_argument("--workers", type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)))
     a = ap.parse_args()
     regions = a.regions.split(",")
     os.makedirs(os.path.join(a.out, "img"), exist_ok=True)
     store = trends.Store(render.compute_extent(regions))
+    import lowcape
+    lc = None if a.no_lowcape else lowcape.Store(render.compute_extent(regions))
 
     if a.run:
-        build(store, dt.datetime.strptime(a.run, "%Y-%m-%dT%H"), regions, a.out, False, a.workers)
+        build(store, lc, dt.datetime.strptime(a.run, "%Y-%m-%dT%H"), regions, a.out, False, a.workers)
         publish()
         return
     stop_at = utcnow() + dt.timedelta(hours=a.hours if a.live else 0)
@@ -223,7 +303,7 @@ def main():
             print("  %s" % e, flush=True)
         if newest is not None and newest != current:
             try:
-                build(store, newest, regions, a.out, a.live, a.workers)
+                build(store, lc, newest, regions, a.out, a.live, a.workers)
                 publish()
                 current = newest
             except Exception as e:                   # e.g. an older run's file not there: try again later

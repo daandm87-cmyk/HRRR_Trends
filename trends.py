@@ -77,6 +77,7 @@ class Store:
     def __init__(self, extent):
         self.extent = extent
         self.grid = None
+        self.hgrid = None                  # HRRR's full grid, for the low-CAPE store
         self.uh = {}
         self._lock = threading.Lock()
 
@@ -88,6 +89,7 @@ class Store:
         with self._lock:                       # eccodes decoding isn't thread-safe
             uh, g = data.decode(path)
             if self.grid is None:
+                self.hgrid = g
                 self.grid = grids.AnalysisGrid(g, self.extent, step=1)
         a = self.grid.take(np.nan_to_num(uh, nan=0.0))
         return a.astype(np.float16)
